@@ -1,0 +1,6 @@
+{
+  "name": "Saylani Student Complaint Management System",
+  "description": "Official-style Saylani Welfare International Trust portal for submitting, tracking, and administering student campus complaints with role-based dashboards and reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
