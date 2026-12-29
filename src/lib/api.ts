@@ -11,11 +11,16 @@ import type {
   UserProfile,
   UserRole,
 } from '../types.ts';
+import { localStore } from './localStore.ts';
 
 let authToken: string | null = null;
+let usingLocalFallback = false;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  if (!token) {
+    localStore.clearSession();
+  }
 }
 
 export function getAuthToken(): string | null {
@@ -30,7 +35,15 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(
+  url: string,
+  options: RequestInit = {},
+  fallback?: () => T | Promise<T>,
+): Promise<T> {
+  if (usingLocalFallback && fallback) {
+    return fallback();
+  }
+
   const headers = new Headers(options.headers);
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
@@ -39,10 +52,31 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(url, { ...options, headers });
+  let response: Response;
+  try {
+    response = await fetch(url, { ...options, headers });
+  } catch (err) {
+    if (fallback) {
+      usingLocalFallback = true;
+      return fallback();
+    }
+    throw err;
+  }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  const isJson = contentType.includes('application/json');
+
+  // Static hosts like Netlify return HTML 404 (or HTML 200 SPA fallback) for /api/*
+  if (!isJson && (response.status === 404 || response.status === 405 || response.ok)) {
+    if (fallback) {
+      usingLocalFallback = true;
+      return fallback();
+    }
+  }
+
   const text = await response.text();
   let payload: Record<string, unknown> = {};
-  if (text) {
+  if (text && isJson) {
     try {
       payload = JSON.parse(text) as Record<string, unknown>;
     } catch {
@@ -63,7 +97,9 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
 
 export const api = {
   getSetupStatus(): Promise<AuthSetupStatus> {
-    return request<AuthSetupStatus>('/api/auth/setup-status');
+    return request<AuthSetupStatus>('/api/auth/setup-status', {}, () =>
+      localStore.getSetupStatus(),
+    );
   },
 
   registerStudent(input: {
@@ -75,10 +111,14 @@ export const api = {
     department: string;
     phone: string;
   }): Promise<{ user: UserProfile; token: string }> {
-    return request('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return request(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      () => localStore.registerStudent(input),
+    );
   },
 
   bootstrapAdmin(input: {
@@ -88,10 +128,14 @@ export const api = {
     campus: string;
     phone: string;
   }): Promise<{ user: UserProfile; token: string }> {
-    return request('/api/auth/bootstrap-admin', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return request(
+      '/api/auth/bootstrap-admin',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      () => localStore.bootstrapAdmin(input),
+    );
   },
 
   login(input: {
@@ -99,14 +143,18 @@ export const api = {
     password: string;
     role: UserRole;
   }): Promise<{ user: UserProfile; token: string }> {
-    return request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return request(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      () => localStore.login(input),
+    );
   },
 
   getMe(): Promise<{ user: UserProfile }> {
-    return request('/api/auth/me');
+    return request('/api/auth/me', {}, () => localStore.getMe());
   },
 
   updateProfile(input: {
@@ -116,18 +164,22 @@ export const api = {
     department: string;
     phone: string;
   }): Promise<{ user: UserProfile }> {
-    return request('/api/profile', {
-      method: 'PATCH',
-      body: JSON.stringify(input),
-    });
+    return request(
+      '/api/profile',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+      () => localStore.updateProfile(input),
+    );
   },
 
   getStudentDashboard(): Promise<StudentDashboardData> {
-    return request('/api/dashboard/student');
+    return request('/api/dashboard/student', {}, () => localStore.getStudentDashboard());
   },
 
   getAdminDashboard(): Promise<AdminDashboardData> {
-    return request('/api/dashboard/admin');
+    return request('/api/dashboard/admin', {}, () => localStore.getAdminDashboard());
   },
 
   getComplaints(params?: {
@@ -142,11 +194,15 @@ export const api = {
     if (params?.status && params.status !== 'All') query.set('status', params.status);
     if (params?.priority && params.priority !== 'All') query.set('priority', params.priority);
     const qs = query.toString();
-    return request(`/api/complaints${qs ? `?${qs}` : ''}`);
+    return request(`/api/complaints${qs ? `?${qs}` : ''}`, {}, () =>
+      localStore.getComplaints(params),
+    );
   },
 
   getComplaint(id: string): Promise<{ complaint: ComplaintRecord }> {
-    return request(`/api/complaints/${encodeURIComponent(id)}`);
+    return request(`/api/complaints/${encodeURIComponent(id)}`, {}, () =>
+      localStore.getComplaint(id),
+    );
   },
 
   createComplaint(input: {
@@ -157,48 +213,68 @@ export const api = {
     priority: ComplaintPriority;
     description: string;
   }): Promise<{ complaint: ComplaintRecord }> {
-    return request('/api/complaints', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
+    return request(
+      '/api/complaints',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      () => localStore.createComplaint(input),
+    );
   },
 
   updateComplaintStatus(
     id: string,
     input: { status: ComplaintStatus; adminNote: string },
   ): Promise<{ complaint: ComplaintRecord }> {
-    return request(`/api/complaints/${encodeURIComponent(id)}/status`, {
-      method: 'PATCH',
-      body: JSON.stringify(input),
-    });
+    return request(
+      `/api/complaints/${encodeURIComponent(id)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+      () => localStore.updateComplaintStatus(id, input),
+    );
   },
 
   deleteComplaint(id: string): Promise<{ deleted: boolean; id: string }> {
-    return request(`/api/complaints/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+    return request(
+      `/api/complaints/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      () => localStore.deleteComplaint(id),
+    );
   },
 
   getStudents(search?: string): Promise<{ students: StudentSummary[] }> {
     const qs = search && search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
-    return request(`/api/admin/students${qs}`);
+    return request(`/api/admin/students${qs}`, {}, () => localStore.getStudents(search));
   },
 
   setStudentActiveStatus(id: string, isActive: boolean): Promise<{ student: UserProfile }> {
-    return request(`/api/admin/students/${encodeURIComponent(id)}/status`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive }),
-    });
+    return request(
+      `/api/admin/students/${encodeURIComponent(id)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive }),
+      },
+      () => localStore.setStudentActiveStatus(id, isActive),
+    );
   },
 
   deleteStudent(id: string): Promise<{ deleted: boolean; id: string }> {
-    return request(`/api/admin/students/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+    return request(
+      `/api/admin/students/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      () => localStore.deleteStudent(id),
+    );
   },
 
   getAdminReports(): Promise<AdminReportData> {
-    return request('/api/admin/reports');
+    return request('/api/admin/reports', {}, () => localStore.getAdminReports());
   },
 };
 
